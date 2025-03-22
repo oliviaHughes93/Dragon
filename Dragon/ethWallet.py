@@ -15,19 +15,97 @@ class EthBulkWalletChecker:
         
         self.shorten = lambda s: f"{s[:4]}...{s[-5:]}" if len(s) >= 9 else s
         self.skippedWallets = 0
+        self.proxyPosition = 0
+        self.totalGrabbed = 0
+        self.totalFailed = 0
         self.results = []
 
-    def getTokenDistro(self, wallet: str):
-        url = f"https://gmgn.ai/defi/quotation/v1/rank/eth/wallets/{wallet}/unique_token_7d?interval=30d"
-        headers = {
-            "User-Agent": ua.random
+    def randomise(self):
+        self.identifier = random.choice([browser for browser in tls_client.settings.ClientIdentifiers.__args__ if browser.startswith(('chrome', 'safari', 'firefox', 'opera'))])
+        self.sendRequest = tls_client.Session(random_tls_extension_order=True, client_identifier=self.identifier)
+        self.sendRequest.timeout_seconds = 60
+
+        parts = self.identifier.split('_')
+        identifier, version, *rest = parts
+        other = rest[0] if rest else None
+        
+        os = 'windows'
+        if identifier == 'opera':
+            identifier = 'chrome'
+        elif version == 'ios':
+            os = 'ios'
+        else:
+            os = 'windows'
+
+        self.user_agent = UserAgent(browsers=[identifier], os=[os], fallback='firefox').random
+    
+
+        self.headers = {
+            'Host': 'gmgn.ai',
+            'accept': 'application/json, text/plain, */*',
+            'accept-language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
+            'dnt': '1',
+            'priority': 'u=1, i',
+            'referer': 'https://gmgn.ai/?chain=eth',
+            'user-agent': self.user_agent
         }
+
+    def loadProxies(self):
+        with open("Dragon/data/Proxies/proxies.txt", 'r') as file:
+            proxies = file.read().splitlines()
+
+        formatted_proxies = []
+        for proxy in proxies:
+            if ':' in proxy:  
+                parts = proxy.split(':')
+                if len(parts) == 4:
+                    ip, port, username, password = parts
+                    formatted_proxies.append({
+                        'http': f"http://{username}:{password}@{ip}:{port}",
+                        'https': f"http://{username}:{password}@{ip}:{port}"
+                    })
+                else:
+                    formatted_proxies.append({
+                        'http': f"http://{proxy}",
+                        'https': f"http://{proxy}"
+                    })
+            else:
+                formatted_proxies.append(f"http://{proxy}")        
+        return formatted_proxies
+    
+    def configureProxy(self, proxy):
+        if isinstance(proxy, dict): 
+            self.sendRequest.proxies = {
+                'http': proxy.get('http'),
+                'https': proxy.get('https')
+            }
+        elif isinstance(proxy, str):
+            self.sendRequest.proxies = {
+                'http': proxy,
+                'https': proxy
+            }
+        else:
+            self.sendRequest.proxies = None
+        return proxy
+    
+    def getNextProxy(self):
+        proxies = self.loadProxies()
+        proxy = proxies[self.proxyPosition % len(proxies)]
+        self.proxyPosition += 1
+        return proxy
+
+    
+    def getTokenDistro(self, wallet: str, useProxies):
+        url = f"https://gmgn.ai/defi/quotation/v1/rank/eth/wallets/{wallet}/unique_token_7d?interval=30d"
         retries = 3
         tokenDistro = []
 
         for attempt in range(retries):
+            self.randomise()
             try:
-                response = self.sendRequest.get(url, headers=headers).json()
+                proxy = self.getNextProxy() if useProxies else None
+                self.configureProxy(proxy)
+                response = self.sendRequest.get(url, headers=self.headers, allow_redirects=True).json()
                 tokenDistro = response['data']['tokens']
                 if tokenDistro:  
                     break
@@ -77,53 +155,69 @@ class EthBulkWalletChecker:
             "600% +": SixPlus
         }
 
-    def getWalletData(self, wallet: str, skipWallets: bool):
+    def getWalletData(self, wallet: str, skipWallets: bool, useProxies):
         url = f"https://gmgn.ai/defi/quotation/v1/smartmoney/eth/walletNew/{wallet}?period=7d"
-        headers = {
-            "User-Agent": ua.random
-        }
-        retries = 3
+        retries = 5
         
         for attempt in range(retries):
             try:
-                response = self.sendRequest.get(url, headers=headers)
+                self.randomise()
+                proxy = self.getNextProxy() if useProxies else None
+                self.configureProxy(proxy)
+                response = self.sendRequest.get(url, headers=self.headers)
                 if response.status_code == 200:
                     data = response.json()
                     if data['msg'] == "success":
                         data = data['data']
                         
                         if skipWallets:
-                            if 'buy_30d' in data and isinstance(data['buy_30d'], (int, float)) and data['buy_30d'] > 0 and float(data['sol_balance']) >= 1.0:
-                                return self.processWalletData(wallet, data, headers)
+                            if 'buy_30d' in data and isinstance(data['buy_30d'], (int, float)) and data['buy_30d'] > 0:
+                                self.totalGrabbed += 1
+                                print(f"[🐲] Successfully grabbed data for {wallet} ({self.totalGrabbed})")#  and float(data['eth_balance']) >= 1.0: (uncomment this to filter out insiders that cashed out already)
+                                return self.processWalletData(wallet, data, self.headers, useProxies)
                             else:
                                 self.skippedWallets += 1
                                 print(f"[🐲] Skipped {self.skippedWallets} wallets", end="\r")
                                 return None
                         else:
-                            return self.processWalletData(wallet, data, headers)
-            
+                            return self.processWalletData(wallet, data, self.headers, useProxies)
             except Exception as e:
-                print(f"[🐲] Error fetching data, trying backup...")
-            
+                self.totalFailed += 1
+                print(f"[🐲] Failed to grab data for {wallet} ({self.totalFailed})")
+
             time.sleep(1)
         
-        print(f"[🐲] Failed to fetch data for wallet {wallet} after {retries} attempts.")
+        if "realized_profit" not in response.text:
+            print(f"[🐲] Failed to grab data for {wallet} after {retries} attempts.")
+        else:
+            print(f"[🐲] Successfully grabbed data for {wallet}")
         return None
 
     
-    def processWalletData(self, wallet, data, headers):
+    def processWalletData(self, wallet, data, headers, useProxies):
         direct_link = f"https://gmgn.ai/eth/address/{wallet}"
         total_profit_percent = f"{data['total_profit_pnl'] * 100:.2f}%" if data['total_profit_pnl'] is not None else "error"
         realized_profit_7d_usd = f"${data['realized_profit_7d']:,.2f}" if data['realized_profit_7d'] is not None else "error"
         realized_profit_30d_usd = f"${data['realized_profit_30d']:,.2f}" if data['realized_profit_30d'] is not None else "error"
         winrate_7d = f"{data['winrate'] * 100:.2f}%" if data['winrate'] is not None else "?"
-        sol_balance = f"{float(data['sol_balance']):.2f}" if data['sol_balance'] is not None else "?"
+        eth_balance = f"{float(data['eth_balance']):.2f}" if data['eth_balance'] is not None else "?"
+        buy_7d = f"{data['buy_7d']}" if data['buy_7d'] is not None else "?"
 
-        try:
-            winrate_30data = self.sendRequest.get(f"https://gmgn.ai/defi/quotation/v1/smartmoney/eth/walletNew/{wallet}?period=30d", headers=headers).json()['data']
-            winrate_30d = f"{winrate_30data['winrate'] * 100:.2f}%" if winrate_30data['winrate'] is not None else "?"
-        except Exception as e:
-            print(f"[🐲] Error fetching winrate 30d data, trying backup..")
+        self.randomise()
+        winrate_30data = self.sendRequest.get(
+            f"https://gmgn.ai/defi/quotation/v1/smartmoney/eth/walletNew/{wallet}?period=30d", 
+            headers=self.headers,
+            allow_redirects=True
+        ).json()['data']
+        winrate_30d = f"{winrate_30data['winrate'] * 100:.2f}%" if winrate_30data['winrate'] is not None else "?"
+
+        #try:
+        #    total_profit_percent_value = float(data['total_profit_pnl']) * 100 if data['total_profit_pnl'] is not None else 0
+        #except Exception:
+        #    total_profit_percent_value = 0
+
+        #if total_profit_percent_value <= 75:
+        #    return None
 
         if "Skipped" in data.get("tags", []):
             return {
@@ -131,13 +225,14 @@ class EthBulkWalletChecker:
                 "tags": ["Skipped"],
                 "directLink": direct_link
             }
-        tokenDistro = self.getTokenDistro(wallet)
+
+        tokenDistro = self.getTokenDistro(wallet, useProxies)
 
         try:
-            tags = data['tags'] 
+            tags = data['tags']
         except Exception:
             tags = "?"
-        
+
         return {
             "wallet": wallet,
             "totalProfitPercent": total_profit_percent,
@@ -146,14 +241,15 @@ class EthBulkWalletChecker:
             "winrate_7d": winrate_7d,
             "winrate_30d": winrate_30d,
             "tags": tags,
-            "sol_balance": sol_balance,
+            "eth_balance": eth_balance,
             "token_distribution": tokenDistro if tokenDistro else {},
-            "directLink": direct_link
+            "directLink": direct_link,
+            "buy_7d": buy_7d
         }
     
-    def fetchWalletData(self, wallets, threads, skipWallets):
+    def fetchWalletData(self, wallets, threads, skipWallets, useProxies):
         with ThreadPoolExecutor(max_workers=threads) as executor:
-            futures = {executor.submit(self.getWalletData, wallet.strip(), skipWallets): wallet for wallet in wallets}
+            futures = {executor.submit(self.getWalletData, wallet.strip(), skipWallets, useProxies): wallet for wallet in wallets}
             for future in as_completed(futures):
                 result = future.result()
                 if result is not None:
